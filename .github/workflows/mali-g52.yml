@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# The experimental branch's checks, on Linux runners only: the patch series applies and each
+# commit compiles (scripts/test-gpu-patches.sh), and metal2vulkan's runtime tests of the floor
+# run on the toolchain its working copy pins. Runs on pushes to experimental/mali-g52 alone.
+# The APK needs the Mac runner of apk.yml (xcode-27) and is not built here.
+name: Mali-G52
+
+on:
+  push:
+    branches: [experimental/mali-g52]
+  workflow_dispatch:
+
+concurrency:
+  group: mali-g52-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/gpu-patches/target-metal2vulkan
+            build/gpu-patches/target-reims-vgpu
+          key: mali-series-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: mali-series-
+      - name: The series apply and read as saved
+        run: scripts/test-gpu-patches.sh series
+      - name: Toolchains
+        run: |
+          for d in build/gpu-patches/metal2vulkan build/gpu-patches/reims-vgpu; do
+            (cd $d && rustup toolchain install)
+          done
+      - name: Each commit compiles
+        run: scripts/test-gpu-patches.sh commits
+
+  floor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/metal2vulkan/target
+          key: mali-floor-${{ hashFiles('gpu/sources.lock', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: mali-floor-
+      - name: metal2vulkan's working copy, patched
+        run: scripts/gpu-sources.sh metal2vulkan
+      - name: Toolchain
+        working-directory: work/src/metal2vulkan
+        run: rustup toolchain install
+      - name: The runtime's floor tests
+        working-directory: work/src/metal2vulkan
+        run: cargo test -p metal2vulkan-runtime --lib floor
+      - name: The floor checker, on the Mali-G52 MC2's own profile
+        run: python3 -I scripts/gpu-floor-check.py gpu/profiles/mali-g52-mc2.json
+        continue-on-error: true
