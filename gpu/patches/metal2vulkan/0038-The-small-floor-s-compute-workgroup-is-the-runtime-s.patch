@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 21:12:23 -0300
+Subject: [PATCH] The small floor's compute workgroup is the runtime's own
+ largest
+
+Under M2V_SMALL_FLOOR a device needed compute workgroups of 512 threads, a number taken from
+a Mali-G78. A Mali-G52 MC2 (MediaTek MT6768, Vulkan 1.3.278, driver v1.r49p1) reports
+maxComputeWorkGroupInvocations 384 and was refused for it, though 512 is no limit of the
+runtime's.
+
+The bound is now the threads of the largest workgroup the runtime makes for itself:
+GRID_TILE_THREADS (256). A tiling kernel runs in one row of them, an image-only kernel in tiles
+of 2^a x 2^b x 2^c with a + b + c = 8 (no side past 256; one deeper than DEEP_THREADGROUP runs
+as one row), or in SQUARE (16x16x1, asserted within it at compile time). A device that offers
+256 runs every pipeline of the runtime's own.
+
+A kernel of the guest whose threadgroup is larger than the device's limit stays refused by
+itself (Limit::ThreadgroupThreads), as before, and the guest is told the device's limit, not
+1024: reims-vgpu's rt_platform::answers takes maxThreadsPerThreadgroup and
+maxTotalThreadsPerThreadgroup from the device's compute limits, and metal2vulkan's
+MetalDeviceProperties::derive takes the minimum of them and 1024.
+
+The floor itself is as it was (1024); only the small floor, which a host asks for, takes more
+devices. A device of 512 or more is taken as before.
+
+Verified: both files parse and stable rustfmt reports no difference in the lines this changes.
+Not run: cargo build and the tests (the pinned nightly and the crates were not available in the
+session that wrote this); no Mali-G52 was available, so nothing was run on one.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RXZ4P2n83qBkM4M3aGt1cU
+---
+ crates/metal2vulkan-runtime/src/floor.rs      | 21 +++++-
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 64 ++++++++++++++++++-
+ 2 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..e7c5422e815aabc8dd5bb61db42d8e6c7868ede7 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -845,7 +845,8 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
+ /// `shaderOutputLayer` unreported ([`SMALL_WITHOUT`]: left off there, and a function that
+ /// writes `Layer` is then refused by the translator), and compute workgroups of
+ /// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
+-/// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
++/// the device's limit, and a dispatch of more is refused; reims-vgpu answers a guest's
++/// `maxThreadsPerThreadgroup` from that same limit). A phone's system needs more of such
+ /// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
+ /// itself stays where it is: [`REQUIRED`] and the limits are what they were.
+ pub(crate) fn small() -> bool {
+@@ -854,8 +855,22 @@ pub(crate) fn small() -> bool {
+ }
+ 
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+-/// small floor ([`small`]).
+-pub(crate) const SMALL_WORKGROUP: u32 = 512;
++/// small floor ([`small`]): the threads of the largest workgroup the runtime makes for itself,
++/// not a round number. A tiling kernel runs in workgroups of one row of
++/// [`GRID_TILE_THREADS`](metal2vulkan::pipeline::GRID_TILE_THREADS) threads; an image-only
++/// kernel's tile is `2^a x 2^b x 2^c` threads with `a + b + c = 8` (no side past 256, and one
++/// deeper than `DEEP_THREADGROUP` runs as one row), and its square is
++/// [`SQUARE`](crate::pipeline::SQUARE). A device that offers this many runs every pipeline of the
++/// runtime's own; a kernel whose threadgroup is larger than the device's limit is refused by
++/// itself (`Limit::ThreadgroupThreads`), and a guest is told the device's limit, as Metal tells it
++/// a smaller device's, not Apple's 1024.
++pub(crate) const SMALL_WORKGROUP: u32 = metal2vulkan::pipeline::GRID_TILE_THREADS;
++
++// The square of an image-only kernel is within the small floor's workgroups.
++const _: () = assert!(
++    crate::pipeline::SQUARE[0] * crate::pipeline::SQUARE[1] * crate::pipeline::SQUARE[2]
++        <= SMALL_WORKGROUP
++);
+ 
+ /// The one feature of [`REQUIRED`] that the small floor ([`small`]) does without, by its
+ /// Vulkan name: enabled where the device reports it, as ever.
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index aab6ed217cf7575c9df46de3878c698432b8cd0d..ab178a4626113ca518bb98011b8890a82e2b3980 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -516,15 +516,75 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
+     let capabilities =
+         crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
+     assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
+-    // Workgroups under 512 are under it too, and so is everything else the floor asks for.
++    // Workgroups under the runtime's own largest are under it too, and so is everything else the
++    // floor asks for.
++    let own = crate::floor::SMALL_WORKGROUP;
+     let mut device = under_the_floor_as_a_g78();
+-    device.limits.max_compute_work_group_invocations = 511;
++    device.limits.max_compute_work_group_invocations = own - 1;
++    assert!(crate::floor::decide_under(&device, true).is_err());
++    let mut device = under_the_floor_as_a_g78();
++    device.limits.max_compute_work_group_invocations = own;
++    device.limits.max_compute_work_group_size = [own, own, 64];
++    assert!(crate::floor::decide_under(&device, true).is_ok());
++    device.limits.max_compute_work_group_size = [own - 1, own, 64];
+     assert!(crate::floor::decide_under(&device, true).is_err());
+     let mut device = under_the_floor_as_a_g78();
+     device.features.core.shader_int64 = vk::FALSE;
+     assert!(crate::floor::decide_under(&device, true).is_err());
+ }
+ 
++/// A device with compute workgroups of 384 threads and nothing else under the floor. The
++/// compute limit is the one item of a Mali-G52 MC2 known (Vulkan 1.3.278, driver v1.r49p1,
++/// `maxComputeWorkGroupInvocations` 384); its other features are not asserted here, and the
++/// work-group sizes per axis are an assumption: the test names the limits, not the device.
++fn with_workgroups_of_384() -> Queried {
++    let mut device = at_the_floor();
++    device.limits.max_compute_work_group_invocations = 384;
++    device.limits.max_compute_work_group_size = [384, 384, 384];
++    device
++}
++
++#[test]
++fn the_small_floor_takes_workgroups_of_384_and_the_floor_does_not() {
++    let device = with_workgroups_of_384();
++    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
++    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
++    // The invocations and the first two axes: the third axis's 384 is over the floor's 64.
++    assert_eq!(named.len(), 3, "{named:?}");
++    assert!(
++        named.iter().all(|m| m.contains("maxComputeWorkGroup")),
++        "{named:?}"
++    );
++    let capabilities =
++        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
++    // Nothing but the limits differs from a device at the floor: every feature is as reported.
++    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
++}
++
++#[test]
++fn the_small_floor_workgroup_is_the_runtimes_own_largest() {
++    // Every workgroup the runtime makes for itself fits it: a tiling kernel's row, an image-only
++    // kernel's square, and the tiles `2^a x 2^b x 2^c` of `a + b + c = 8`.
++    let own = crate::floor::SMALL_WORKGROUP;
++    assert_eq!(own, metal2vulkan::pipeline::GRID_TILE_THREADS);
++    let square = crate::pipeline::SQUARE;
++    assert!(square.iter().product::<u32>() <= own);
++    for a in 0..=8u32 {
++        for b in 0..=(8 - a) {
++            let c = 8 - a - b;
++            let tile = [1u32 << a, 1 << b, 1 << c];
++            assert_eq!(tile.iter().product::<u32>(), own, "{tile:?}");
++            // One deeper than `DEEP_THREADGROUP` runs as one row of `own` threads.
++            let run = match tile[2] > metal2vulkan::pipeline::DEEP_THREADGROUP {
++                true => [own, 1, 1],
++                false => tile,
++            };
++            assert!(run[0] <= own && run[1] <= own, "{tile:?}");
++            assert!(run[2] <= 64, "{tile:?}");
++        }
++    }
++}
++
+ #[test]
+ fn each_missing_feature_is_named() {
+     const V11: &str = "VkPhysicalDeviceVulkan11Features";

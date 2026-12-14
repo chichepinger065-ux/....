@@ -89,7 +89,8 @@ final class Gpu {
      * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
      * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with).
+     * two-plane blends it composites with). A phone's system is tried so only where the file
+     * `gpu-small-floor` is in the app's files directory ({@link #smallFloor}).
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
@@ -107,9 +108,8 @@ final class Gpu {
                 if (!hasMacBundle) return Collections.emptyList();
             }
             log.delete();
-            boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (smallFloor(c, home) ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, home)) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
@@ -176,9 +176,8 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (smallFloor(c, home) ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, null)) {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
@@ -199,6 +198,20 @@ final class Gpu {
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
+    }
+
+    /**
+     * Whether a host that no driver's device lets start is tried once more under the small
+     * floor (floor.rs, `small`): always for a watch's system, and for a phone's only where the
+     * file `gpu-small-floor` is in `home`. That is an experiment, off by default: the GPU then
+     * draws for the apps alone and the window server composites on the CPU, which a phone's
+     * system has not been run with on a device below the floor.
+     */
+    private static boolean smallFloor(Context c, File home) {
+        Device device = Device.current(c);
+        if (device == Device.WATCH) return true;
+        if (device != Device.PHONE) return false;
+        return new File(home, "gpu-small-floor").exists();
     }
 
     /**
