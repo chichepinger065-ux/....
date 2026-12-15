@@ -67,6 +67,9 @@ jobs:
       - name: The translator's waterfall tests
         working-directory: work/src/metal2vulkan
         run: ../../../scripts/ci-annotate.sh waterfall cargo test -p metal2vulkan --lib waterfall
+      - name: The translator's slot capacity test
+        working-directory: work/src/metal2vulkan
+        run: ../../../scripts/ci-annotate.sh slots cargo test -p metal2vulkan --lib slot_capacity
       - name: The floor checker, on the Mali-G52 MC2's own profile
         run: python3 -I scripts/gpu-floor-check.py gpu/profiles/mali-g52-mc2.json
         continue-on-error: true

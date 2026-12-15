@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 04:09:20 -0300
+Subject: [PATCH] pipeline: slot_capacity, the heap arrays' sizes under a
+ device's per-stage limits
+
+The slotted heap form sizes each array by the descriptors a stage can hold without update after
+bind: the least of the stage's and the set's limit, capped at the identity arrays' length. Tested on
+lavapipe's profile edited to the Mali-G52's per-stage limits (256, 21, 128) and unedited.
+
+Not run on a device; no caller yet.
+---
+ crates/metal2vulkan/src/pipeline/link.rs      | 37 +++++++++++++++
+ .../metal2vulkan/src/pipeline/link/tests.rs   | 45 +++++++++++++++++++
+ crates/metal2vulkan/src/pipeline/mod.rs       |  4 +-
+ 3 files changed, 84 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 166cf92ab854c4bac292b2592ededb74a2953ccf..8c17babb2fb25188682620e938aeedf358560ff4 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -1239,6 +1239,43 @@ pub fn heap_sampler_capacity(p: &DeviceProfile) -> u32 {
+     capacity as u32
+ }
+ 
++/// The elements of each heap array of the slotted form: the descriptors a pipeline stage can hold
++/// of each kind without update after bind, the least of the stage's limit and the set's, capped at
++/// the identity arrays' length ([`IDENTITY_TEXTURES`], [`IDENTITY_SAMPLERS`]). A device whose
++/// capacities equal the identity arrays' has no use for the form.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SlotCapacity {
++    /// Sampled images (`maxPerStageDescriptorSampledImages`, `maxDescriptorSetSampledImages`).
++    pub sampled: u32,
++    /// Storage images (`maxPerStageDescriptorStorageImages`, `maxDescriptorSetStorageImages`).
++    pub storage: u32,
++    /// Samplers (`maxPerStageDescriptorSamplers`, `maxDescriptorSetSamplers`).
++    pub samplers: u32,
++}
++
++/// The [`SlotCapacity`] of `p`, from its limits alone.
++pub fn slot_capacity(p: &DeviceProfile) -> SlotCapacity {
++    let l = &p.fields().limits;
++    let cap = |stage: u32, set: u32, ceiling: u32| stage.min(set).min(ceiling);
++    SlotCapacity {
++        sampled: cap(
++            l.max_per_stage_descriptor_sampled_images,
++            l.max_descriptor_set_sampled_images,
++            IDENTITY_TEXTURES,
++        ),
++        storage: cap(
++            l.max_per_stage_descriptor_storage_images,
++            l.max_descriptor_set_storage_images,
++            IDENTITY_TEXTURES,
++        ),
++        samplers: cap(
++            l.max_per_stage_descriptor_samplers,
++            l.max_descriptor_set_samplers,
++            IDENTITY_SAMPLERS,
++        ),
++    }
++}
++
+ /// Whether set 1's heap arrays are `UPDATE_UNUSED_WHILE_PENDING` on `p`: where the profile has
+ /// `descriptorBindingUpdateUnusedWhilePending`, so a consumer keeping one heap set for every
+ /// command buffer can write an element no pending command buffer reads. A function that declares
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 0e0d03a444a7bdd2734e85813b56241fe333bd07..05ee1b13425964dcd0de1fefe5f9d239188e8a3b 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1795,3 +1795,48 @@ fn a_binding_counts_the_variables_its_entry_point_uses() {
+     assert_eq!(used(module(0x0001_0300, &[17])), Some(2));
+     assert_eq!(used(module(0x0001_0500, &[17])), None);
+ }
++
++/// Committed profile `stem` with the three per-stage limits slotted arrays are sized by edited to
++/// the Mali-G52's (256 sampled images, 21 storage images, 128 samplers), each stated once.
++fn profile_with_mali_stage_limits(stem: &str) -> DeviceProfile {
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../metal2vulkan-validation/profiles")
++        .join(format!("{stem}.json"));
++    let mut text = std::fs::read_to_string(path).expect("profile text");
++    for (key, value) in [
++        ("maxPerStageDescriptorSampledImages", 256),
++        ("maxPerStageDescriptorStorageImages", 21),
++        ("maxPerStageDescriptorSamplers", 128),
++    ] {
++        let at = text.find(&format!("\"{key}\": ")).expect(key);
++        let end = at + text[at..].find(',').expect("comma");
++        text.replace_range(at..end, &format!("\"{key}\": {value}"));
++    }
++    let desc = crate::device::DeviceDescription::from_khronos_json(&text, None).expect("desc");
++    crate::device::Device::from_queries(desc)
++        .expect("device")
++        .profile()
++        .clone()
++}
++
++/// A device's stage limits size the slotted arrays, and a device above the identity arrays' length
++/// has the identity arrays' own.
++#[test]
++fn slot_capacity_follows_the_stage_and_set_limits() {
++    assert_eq!(
++        slot_capacity(&profile_with_mali_stage_limits("lavapipe")),
++        SlotCapacity {
++            sampled: 256,
++            storage: 21,
++            samplers: 128,
++        }
++    );
++    assert_eq!(
++        slot_capacity(&profile("lavapipe")),
++        SlotCapacity {
++            sampled: IDENTITY_TEXTURES,
++            storage: IDENTITY_TEXTURES,
++            samplers: IDENTITY_SAMPLERS,
++        }
++    );
++}
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index d52e9ff962e8872594fe5f14b928d530e503c0ea..387017941159426d4379dd2b93663c7e5a552b31 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -131,8 +131,8 @@ pub use layout::{
+     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
+ };
+ pub use link::{
+-    heap_sampler_capacity, heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET,
+-    IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, OCCUPANCY_BINDING,
++    heap_sampler_capacity, heap_unused_while_pending, in_place_word, slot_capacity, SlotCapacity,
++    INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, OCCUPANCY_BINDING,
+     OCCUPANCY_SAMPLED_WORD_BASE, OCCUPANCY_SECOND_PLANE_WORD_BASE,
+     OCCUPANCY_STORAGE_TEXEL_WORD_BASE, OCCUPANCY_STORAGE_WORD_BASE,
+     OCCUPANCY_UNIFORM_TEXEL_WORD_BASE, OCCUPANCY_WORDS, SECOND_PLANE_SET,
