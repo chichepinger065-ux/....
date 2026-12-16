@@ -122,3 +122,17 @@ Orden recomendado, cada una puede descartar el proyecto:
 Rama `experimental/mali-g52` del fork, parches `gpu/patches/metal2vulkan/0038-0040`, workflow
 `mali-g52.yml`, `scripts/gpu-floor-check.py`, `scripts/ci-annotate.sh` y el perfil `gpu/profiles/mali-g52-mc2.json`.
 Reproducir el estado del verificador: `python3 -I scripts/gpu-floor-check.py gpu/profiles/mali-g52-mc2.json`.
+
+## Estado de G0 (añadido después del informe)
+
+Implementado: parche `reims-vgpu` 0021 (`rt_platform/demand.rs`). Por encoder cuenta las texturas distintas
+ligadas a slots o declaradas en lectura, los samplers, las texturas declaradas en escritura (`useResources`
+con usage de escritura) y los buffers y heaps declarados; al terminar el encoder suma por tipo (render/compute) y
+`diag::write` imprime `reims-vgpu: rt-diag demand: ...` con máximos y cuántos encoders superan 256 / 128 / 21.
+Verificado: compila (serie de parches en CI, 21/21). **No ejecutado.**
+
+Limitaciones: solo corre en el camino `RtPlatform` (GPU por Vulkan); en la Mali ese camino no abre el dispositivo,
+así que **este teléfono no puede medirlo**. Hace falta un dispositivo donde la GPU ya funcione y un build con el
+parche, y el APK exige el runner macOS (sección 5). Los miembros de un heap no se cuentan: la cifra es una
+cota inferior si el guest llega a texturas por heaps. Las texturas de slot escritas en el shader no se
+distinguen de las leídas, así que "escritas" solo cubre las declaradas con `useResources`.
