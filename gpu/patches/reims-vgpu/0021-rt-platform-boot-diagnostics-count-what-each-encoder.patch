@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 00:42:50 -0300
+Subject: [PATCH] rt platform: boot diagnostics count what each encoder names
+
+Per encoder: the distinct textures bound to slots or declared read, the samplers bound, the
+textures declared written, the buffers and heaps declared by useResources and useHeaps, summed
+per kind of encoder when it ends and written as 'rt-diag demand' lines. It measures how many
+descriptors a per-encoder table would hold, against a device with few per stage. A heap's members
+are not counted, so the line is a lower bound where textures are reached through heaps.
+
+Compiled by CI only; not run.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   1 +
+ .../src/rt_platform/compute.rs                |   6 +
+ .../src/rt_platform/demand.rs                 | 248 ++++++++++++++++++
+ .../reims-vgpu-vulkan/src/rt_platform/diag.rs |   1 +
+ .../src/rt_platform/render.rs                 |   6 +
+ 5 files changed, 262 insertions(+)
+ create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/demand.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index a83f7298190bf72530b215ccd0dee39c4ea9d517..cfc76bc7b364a08c39da8b50a54323710d76a766 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -45,6 +45,7 @@ pub mod buffer;
+ pub mod command;
+ pub mod compute;
+ pub mod copied;
++pub mod demand;
+ #[cfg(windows)]
+ pub mod d3d11_surface;
+ pub mod descriptor;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index e237bf67c1d08cb1101a83430b1f940c1b8082ed..36b93f9fbd04cbc8d7876dbfe467e65f6a75daa0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -90,6 +90,7 @@ use crate::core::sync::Mutex;
+ use super::blit::{NIL, Stop, report};
+ use super::command::{Kept, OpenMark};
+ use super::copied::Used;
++use super::demand::{Demand, Kind};
+ use super::diag::{FunctionName, Use};
+ use super::fault::{EncoderKind, EncoderNames, Naming};
+ use super::stage::{StageKey, skipped, unfilled_at_dispatch};
+@@ -149,6 +150,8 @@ struct Open {
+     /// The name of the kernel of the pipeline state set last, which the first line of each kind
+     /// of rt's refusals of a dispatch names (`super::unbuilt::naming_functions`).
+     kernel: Option<FunctionName>,
++    /// The distinct resources it names (`super::demand`).
++    demand: Demand,
+     /// What its commands name, for a lost device's lines (`super::fault`'s docs, "The command
+     /// buffers in flight"), which join its command buffer's as it ends or goes.
+     naming: Naming,
+@@ -170,6 +173,7 @@ impl RtComputeEncoder {
+                 rt: Some(encoder),
+                 pipeline: None,
+                 kernel: None,
++                demand: Demand::default(),
+                 naming: Naming::new(kept.encoded(), names),
+             }),
+             mark,
+@@ -572,6 +576,7 @@ impl RtObj<RtComputeEncoder> {
+         let dispatch = dispatches(&cmd);
+         note_copies(self.kept.copies(), &cmd);
+         let mut open = self.open.lock();
++        open.demand.compute(&cmd);
+         if let Some(names) = open.naming.names() {
+             note_names(names, &cmd);
+         }
+@@ -586,6 +591,7 @@ impl RtObj<RtComputeEncoder> {
+             e.end_encoding();
+             self.mark.end();
+             open.naming.end();
++            open.demand.end(Kind::Compute);
+         }
+         drop(open);
+         let Some(stop) = stopped else {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/demand.rs b/crates/reims-vgpu-vulkan/src/rt_platform/demand.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eb228dbb856fb75577828add97437522c6b5fb2
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/demand.rs
+@@ -0,0 +1,248 @@
++//! What each encoder names: the boot diagnostics' count of the distinct textures it binds to
++//! slots, the samplers it binds, the resources it declares with `useResources:` (textures read,
++//! textures written, buffers) and the heaps it declares with `useHeaps:`, summed per kind of
++//! encoder when it ends, as `reims-vgpu: rt-diag demand: ...` ([`write`], which `diag::write`
++//! runs).
++//!
++//! It measures how many descriptors a per-encoder table would have to hold, against a device that
++//! holds few per stage (a Mali-G52: 256 sampled images, 21 storage images, 128 samplers). A
++//! texture an argument buffer holds is counted only where the encoder declares it with
++//! `useResources:` or through a heap with `useHeaps:`; a heap's members are not counted, so the
++//! line is a lower bound where the guest reaches textures through heaps.
++
++use std::collections::BTreeSet;
++use std::fmt::Write as _;
++
++use crate::core::platform::blit::ResourceRef;
++use crate::core::platform::compute::ComputeCmd;
++use crate::core::platform::render::RenderCmd;
++use crate::core::platform::{Handle, Platform};
++use crate::core::sync::Mutex;
++
++/// The per-stage sampled images, storage images and samplers a Mali-G52 holds.
++const SAMPLED_LIMIT: u64 = 256;
++const STORAGE_LIMIT: u64 = 21;
++const SAMPLER_LIMIT: u64 = 128;
++
++/// The kind of encoder an encoder's demand is summed under.
++#[derive(Clone, Copy)]
++pub enum Kind {
++    Render,
++    Compute,
++}
++
++/// What one open encoder has named so far, by object id.
++#[derive(Default)]
++pub struct Demand {
++    /// The textures bound to slots.
++    bound: BTreeSet<u64>,
++    /// The samplers bound.
++    samplers: BTreeSet<u64>,
++    /// The textures `useResources:` declares without a write.
++    read: BTreeSet<u64>,
++    /// The textures `useResources:` declares with a write (usage bit 2).
++    written: BTreeSet<u64>,
++    /// The buffers `useResources:` declares.
++    buffers: BTreeSet<u64>,
++    /// The heaps `useHeaps:` declares.
++    heaps: BTreeSet<u64>,
++}
++
++const WRITE: u64 = 2;
++
++impl Demand {
++    fn textures<'a, T: Handle + 'a>(&mut self, textures: impl IntoIterator<Item = Option<&'a T>>) {
++        for t in textures.into_iter().flatten() {
++            self.bound.insert(t.id().0);
++        }
++    }
++
++    fn samplers<'a, T: Handle + 'a>(&mut self, samplers: impl IntoIterator<Item = Option<&'a T>>) {
++        for s in samplers.into_iter().flatten() {
++            self.samplers.insert(s.id().0);
++        }
++    }
++
++    fn heaps<'a, T: Handle + 'a>(&mut self, heaps: impl IntoIterator<Item = Option<&'a T>>) {
++        for h in heaps.into_iter().flatten() {
++            self.heaps.insert(h.id().0);
++        }
++    }
++
++    fn resources<P: Platform>(&mut self, resources: &[Option<ResourceRef<'_, P>>], usage: u64) {
++        for r in resources.iter().flatten() {
++            match r {
++                ResourceRef::Buffer(b) => {
++                    self.buffers.insert(b.id().0);
++                }
++                ResourceRef::Texture(t) if usage & WRITE != 0 => {
++                    self.written.insert(t.id().0);
++                }
++                ResourceRef::Texture(t) => {
++                    self.read.insert(t.id().0);
++                }
++                ResourceRef::Icb(_) => {}
++            }
++        }
++    }
++
++    /// Notes `cmd` of a render encoder.
++    pub fn render<P: Platform>(&mut self, cmd: &RenderCmd<'_, P>) {
++        match cmd {
++            RenderCmd::SetFragmentTexture { texture, .. } => self.textures([*texture]),
++            RenderCmd::SetFragmentTextures { textures, .. }
++            | RenderCmd::SetVertexTextures { textures, .. }
++            | RenderCmd::SetTileTextures { textures, .. }
++            | RenderCmd::SetMeshTextures { textures, .. }
++            | RenderCmd::SetObjectTextures { textures, .. } => {
++                self.textures(textures.iter().copied());
++            }
++            RenderCmd::SetFragmentSamplerStates { samplers, .. }
++            | RenderCmd::SetVertexSamplerStates { samplers, .. }
++            | RenderCmd::SetTileSamplerStates { samplers, .. }
++            | RenderCmd::SetMeshSamplerStates { samplers, .. }
++            | RenderCmd::SetObjectSamplerStates { samplers, .. }
++            | RenderCmd::SetFragmentSamplerStatesLodClamps { samplers, .. }
++            | RenderCmd::SetVertexSamplerStatesLodClamps { samplers, .. }
++            | RenderCmd::SetTileSamplerStatesLodClamps { samplers, .. }
++            | RenderCmd::SetMeshSamplerStatesLodClamps { samplers, .. }
++            | RenderCmd::SetObjectSamplerStatesLodClamps { samplers, .. } => {
++                self.samplers(samplers.iter().copied());
++            }
++            RenderCmd::UseResources { resources, usage }
++            | RenderCmd::UseResourcesStages {
++                resources, usage, ..
++            } => self.resources::<P>(resources, *usage),
++            RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
++                self.heaps(heaps.iter().copied());
++            }
++            _ => {}
++        }
++    }
++
++    /// Notes `cmd` of a compute encoder.
++    pub fn compute<P: Platform>(&mut self, cmd: &ComputeCmd<'_, P>) {
++        match cmd {
++            ComputeCmd::SetTexture { texture, .. } => self.textures([*texture]),
++            ComputeCmd::SetTextures { textures, .. } => self.textures(textures.iter().copied()),
++            ComputeCmd::SetSamplerStates { samplers, .. }
++            | ComputeCmd::SetSamplerStatesLodClamps { samplers, .. } => {
++                self.samplers(samplers.iter().copied());
++            }
++            ComputeCmd::UseResources { resources, usage } => {
++                self.resources::<P>(resources, *usage);
++            }
++            ComputeCmd::UseHeaps { heaps } => self.heaps(heaps.iter().copied()),
++            _ => {}
++        }
++    }
++
++    /// Sums the encoder into `kind`'s totals as it ends, and forgets what it named.
++    pub fn end(&mut self, kind: Kind) {
++        // Sampled: a texture bound to a slot or declared for reading (a slot may be written in
++        // the shader, which no command says: it counts under sampled and is not counted under
++        // storage). Storage: the textures declared written.
++        let sampled = self.bound.union(&self.read).count() as u64;
++        let sample = Sample {
++            sampled,
++            samplers: self.samplers.len() as u64,
++            declared: (self.read.len() + self.written.len()) as u64,
++            written: self.written.len() as u64,
++            buffers: self.buffers.len() as u64,
++            heaps: self.heaps.len() as u64,
++        };
++        let slot = match kind {
++            Kind::Render => 0,
++            Kind::Compute => 1,
++        };
++        TOTALS.lock()[slot].add(&sample);
++        *self = Demand::default();
++    }
++}
++
++struct Sample {
++    sampled: u64,
++    samplers: u64,
++    declared: u64,
++    written: u64,
++    buffers: u64,
++    heaps: u64,
++}
++
++#[derive(Clone, Copy)]
++struct Totals {
++    encoders: u64,
++    max_sampled: u64,
++    over_sampled: u64,
++    max_samplers: u64,
++    over_samplers: u64,
++    max_declared: u64,
++    max_written: u64,
++    over_written: u64,
++    max_buffers: u64,
++    max_heaps: u64,
++    with_heaps: u64,
++}
++
++impl Totals {
++    const fn new() -> Totals {
++        Totals {
++            encoders: 0,
++            max_sampled: 0,
++            over_sampled: 0,
++            max_samplers: 0,
++            over_samplers: 0,
++            max_declared: 0,
++            max_written: 0,
++            over_written: 0,
++            max_buffers: 0,
++            max_heaps: 0,
++            with_heaps: 0,
++        }
++    }
++
++    fn add(&mut self, s: &Sample) {
++        self.encoders += 1;
++        self.max_sampled = self.max_sampled.max(s.sampled);
++        self.over_sampled += u64::from(s.sampled > SAMPLED_LIMIT);
++        self.max_samplers = self.max_samplers.max(s.samplers);
++        self.over_samplers += u64::from(s.samplers > SAMPLER_LIMIT);
++        self.max_declared = self.max_declared.max(s.declared);
++        self.max_written = self.max_written.max(s.written);
++        self.over_written += u64::from(s.written > STORAGE_LIMIT);
++        self.max_buffers = self.max_buffers.max(s.buffers);
++        self.max_heaps = self.max_heaps.max(s.heaps);
++        self.with_heaps += u64::from(s.heaps > 0);
++    }
++}
++
++/// The process's totals: render encoders, then compute encoders.
++static TOTALS: Mutex<[Totals; 2]> = Mutex::new([Totals::new(); 2]);
++
++/// Writes the demand lines (the module's docs) into `out`.
++pub fn write(out: &mut String) {
++    let totals = *TOTALS.lock();
++    for (name, t) in ["render", "compute"].into_iter().zip(totals) {
++        if t.encoders == 0 {
++            continue;
++        }
++        let _ = writeln!(
++            out,
++            "reims-vgpu: rt-diag demand: {name}: {} encoders; textures bound or read max {} \
++             (over {SAMPLED_LIMIT}: {}); samplers max {} (over {SAMPLER_LIMIT}: {}); textures \
++             declared max {}; declared written max {} (over {STORAGE_LIMIT}: {}); buffers \
++             declared max {}; heaps declared max {} ({} encoders)",
++            t.encoders,
++            t.max_sampled,
++            t.over_sampled,
++            t.max_samplers,
++            t.over_samplers,
++            t.max_declared,
++            t.max_written,
++            t.over_written,
++            t.max_buffers,
++            t.max_heaps,
++            t.with_heaps,
++        );
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+index b13cedef4bca2b0db02c533f194bb941e70cfe0e..04890d59986508a404cec11ca146b4aa9c05a6ac 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+@@ -2592,6 +2592,7 @@ pub fn write() {
+             "reims-vgpu: rt-diag fetched-attachment: {process}: {class}: {n}"
+         );
+     }
++    super::demand::write(&mut out);
+     let (made, borders) = *SAMPLERS.lock();
+     if made != 0 {
+         let _ = writeln!(
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..2ee71590f11d77c1d06430af4c77d41d3ebd2575 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -142,6 +142,7 @@ use super::blit::{Stop, report};
+ use super::command::{Kept, OpenMark};
+ use super::compute::{declared, resource_usage, slots, small};
+ use super::copied::Used;
++use super::demand::{Demand, Kind};
+ use super::diag::{self, Bound, Point, Target, Use};
+ use super::fault::{EncoderKind, EncoderNames, Naming};
+ use super::render_pipeline::{Formats, Raster, RtRenderPipeline};
+@@ -181,6 +182,8 @@ struct Open {
+     pipeline: Option<ObjId>,
+     /// What the boot diagnostics read of a draw rt refuses (`diag::attachment_read`).
+     seen: Seen,
++    /// The distinct resources it names (`super::demand`).
++    demand: Demand,
+     /// What its pass and commands name, for a lost device's lines (`super::fault`'s docs, "The
+     /// command buffers in flight"), which join its command buffer's as it ends or goes.
+     naming: Naming,
+@@ -216,6 +219,7 @@ impl RtRenderEncoder {
+                 rt: Some(encoder),
+                 pipeline: None,
+                 seen: Seen::default(),
++                demand: Demand::default(),
+                 naming: Naming::new(kept.encoded(), names),
+             })),
+             mark,
+@@ -1322,6 +1326,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+             note_copies(self.kept.copies(), &cmd);
+             let held = self.open.lock();
+             let mut open = held.borrow_mut();
++            open.demand.render(&cmd);
+             if let Some(names) = open.naming.names() {
+                 note_names(names, &cmd);
+             }
+@@ -1331,6 +1336,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+                 e.end_encoding();
+                 self.mark.end();
+                 open.naming.end();
++                open.demand.end(Kind::Render);
+             }
+             drop(open);
+             drop(held);
