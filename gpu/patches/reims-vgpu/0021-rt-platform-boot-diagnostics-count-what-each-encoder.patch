@@ -17,8 +17,8 @@ Signed-off-by: Claude <noreply@anthropic.com>
  .../src/rt_platform/compute.rs                |   6 +
  .../src/rt_platform/demand.rs                 | 248 ++++++++++++++++++
  .../reims-vgpu-vulkan/src/rt_platform/diag.rs |   1 +
- .../src/rt_platform/render.rs                 |   6 +
- 5 files changed, 262 insertions(+)
+ .../src/rt_platform/render.rs                 |   7 +
+ 5 files changed, 263 insertions(+)
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/demand.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
@@ -345,7 +345,7 @@ index b13cedef4bca2b0db02c533f194bb941e70cfe0e..04890d59986508a404cec11ca146b4aa
      if made != 0 {
          let _ = writeln!(
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..2ee71590f11d77c1d06430af4c77d41d3ebd2575 100644
+index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..59b2396619548f3a60db5ec1c62fbffe3a1ccc2f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 @@ -142,6 +142,7 @@ use super::blit::{Stop, report};
@@ -373,7 +373,15 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..2ee71590f11d77c1d06430af4c77d41d
                  naming: Naming::new(kept.encoded(), names),
              })),
              mark,
-@@ -1322,6 +1326,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+@@ -1256,6 +1260,7 @@ impl RtObj<RtRenderEncoder> {
+             pipeline,
+             seen,
+             naming,
++            ..
+         } = &mut *open;
+         let (Some(encoder), Some(_), Some(names)) = (rt, pipeline, naming.names()) else {
+             return None;
+@@ -1322,6 +1327,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
              note_copies(self.kept.copies(), &cmd);
              let held = self.open.lock();
              let mut open = held.borrow_mut();
@@ -381,7 +389,7 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..2ee71590f11d77c1d06430af4c77d41d
              if let Some(names) = open.naming.names() {
                  note_names(names, &cmd);
              }
-@@ -1331,6 +1336,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+@@ -1331,6 +1337,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
                  e.end_encoding();
                  self.mark.end();
                  open.naming.end();
